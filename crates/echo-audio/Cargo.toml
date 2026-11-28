@@ -33,6 +33,9 @@ rubato.workspace = true
 # (preprocess::silero_vad).
 tract-onnx.workspace = true
 
+# Acoustic echo cancellation for Mixed mode (pure-Rust WebRTC AEC3 port).
+sonora.workspace = true
+
 # macOS system-audio capture via ScreenCaptureKit. Provides loopback of any
 # app's audio (Zoom, Teams, browser tabs) without virtual devices.
 [target.'cfg(target_os = "macos")'.dependencies]
