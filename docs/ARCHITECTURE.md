@@ -854,7 +854,7 @@ La app solo hace tráfico de red en estos casos:
 - `com.apple.security.device.microphone` — redundante por TCC
 - `NSMicrophoneUsageDescription` en Info.plist
 - `NSAudioCaptureUsageDescription` en Info.plist — audio del sistema con Core Audio process taps (macOS 14.2+); macOS pide "Grabación de audio del sistema"
-- `NSScreenCaptureUsageDescription` en Info.plist — solo para el respaldo con ScreenCaptureKit (macOS < 14.2 o si el tap no arranca), que pide esto aunque solo usemos audio
+- `NSScreenCaptureUsageDescription` en Info.plist — solo para el respaldo con ScreenCaptureKit (macOS < 14.2, si el tap no arranca o si no se puede reconstruir a mitad de sesión), que pide esto aunque solo usemos audio
 
 **Windows:**
 - `microphone` en el manifest de la app (Windows 10+).
