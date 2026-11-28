@@ -35,8 +35,9 @@ A spike on macOS 27.2 (`odd/tasks/core-audio-taps.md`, T0) confirmed:
    **global process tap** that excludes EchoNote's own process and leaves the user's audio
    unmuted (`CoreAudioTapCapture`, `capture/macos_tap.rs`).
 2. **ScreenCaptureKit stays as fallback**, through a generic `FallbackAudioCapture`. It is used
-   on macOS older than 14.2 and whenever the tap cannot list or start.
-   `RoutingAudioCapture::with_default_adapters` composes the two.
+   on macOS older than 14.2, whenever the tap cannot list or start, and when the tap's stream
+   ends mid-session (see decision 6). `RoutingAudioCapture::with_default_adapters` composes the
+   two.
 3. `AudioHardwareCreateProcessTap` / `AudioHardwareDestroyProcessTap` are resolved with
    **`dlsym` at runtime**. Rust `extern` declarations are not weak; the linker binds them lazily
    (`dyld_info -fixups`: `lazy-bind`), so calling them on macOS 11–14.1 would abort the process.
@@ -63,7 +64,12 @@ A spike on macOS 27.2 (`odd/tasks/core-audio-taps.md`, T0) confirmed:
    Decided by the owner after the denial test.
 6. Switching the default output keeps a global tap working (observed: about 1 s gap, filled with
    silence). If the device that clocks the aggregate disappears, the tap is rebuilt on the new
-   default output with the same backoff as the microphone.
+   default output with the same backoff as the microphone. If every attempt fails, the tap's
+   stream ends and `FallbackAudioCapture` starts ScreenCaptureKit with the same spec. The
+   session's stream continues on the same timeline: silence covers the time between the tap's
+   last frame and ScreenCaptureKit going live, and ScreenCaptureKit's frames keep their own
+   format. The pending start lives in the stream, not in `next_frame`, because the Mixed mixer
+   drops `next_frame` inside `select!` whenever the microphone answers first.
 
 ## Consequences
 
@@ -81,9 +87,15 @@ A spike on macOS 27.2 (`odd/tasks/core-audio-taps.md`, T0) confirmed:
   Recording, requested for the next session, and Screen Recording, for the ScreenCaptureKit
   fallback. A follow-up is to ask for System Audio Recording during onboarding.
 - The Screen Recording usage string stays in `Info.plist` for the fallback.
-- The fallback applies when a session **starts**. If the tap's clock device disappears and the
-  tap cannot be rebuilt, that session's system audio ends; ScreenCaptureKit does not take over
-  mid-session. That can happen when a Mac's only output, such as a headset, disconnects.
+- When the tap cannot be rebuilt mid-session (a Mac's only output, such as a headset,
+  disconnects), ScreenCaptureKit takes over after the tap's retries, about 30 s. That stretch is
+  silence in the recording. ScreenCaptureKit may show the Screen Recording prompt at that
+  moment if it was never granted. Before this, the session's system audio ended, and in Mixed
+  mode the mixer stopped with it, so the microphone was lost too.
+- In Mixed mode the mixer already pads a stalled source, so the handover's gap silence arrives on
+  top of that padding. The mixer caps each source's buffer at 320 ms by dropping its oldest
+  samples (with a drift warning in the log), so after a handover the system side can run up to
+  about 320 ms behind the microphone for the rest of the session.
 - If the permission is revoked mid-session, the tap goes quiet and the stream carries silence. A
   debug log marks each switch into and out of the quiet state.
 
