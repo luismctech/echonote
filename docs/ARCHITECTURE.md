@@ -128,6 +128,7 @@ Estos principios son la constitución del proyecto. Cuando una decisión técnic
 | Base de datos | SQLite + SQLCipher | 3.45 |
 | Captura audio mic | cpal | 0.15 |
 | Captura audio sistema | wasapi (Win) / Core Audio process taps en macOS 14.2+ con screencapturekit como respaldo (Mac, [ADR 0002](adr/0002-core-audio-taps-for-macos-system-audio.md)) / PulseAudio vía cpal (Linux) | — |
+| Cancelación de eco (modo Mixed) | sonora (port en Rust de WebRTC AEC3), con el audio del sistema como referencia ([ADR 0003](adr/0003-acoustic-echo-cancellation-in-mixed-capture.md)) | 0.3 |
 | IPC | Tauri commands & events | — |
 | Build frontend | Vite | 5.x |
 | Build backend | Cargo | estable |
