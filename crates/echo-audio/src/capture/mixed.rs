@@ -11,6 +11,13 @@
 //! padded with silence after a bounded skew, so one dead source never
 //! stalls the mix.
 //!
+//! With speakers the microphone also hears what the system plays. Before
+//! mixing, every microphone frame goes through an [`EchoCanceller`] that
+//! uses the matching system frame as its far-end reference, so the remote
+//! side is not transcribed twice. Cancellation runs whatever the mix
+//! controls say: the echo is in the room even when system audio is muted
+//! in the mix.
+//!
 //! Each source can be independently muted at any time by storing `false`
 //! in the corresponding `Arc<AtomicBool>` returned alongside the stream.
 //! When a source is muted its samples are zeroed in the mix; the underlying
@@ -26,6 +33,7 @@ use tracing::{debug, warn};
 
 use echo_domain::{AudioFormat, AudioFrame, AudioStream, DomainError, Sample};
 
+use crate::preprocess::echo_cancel::EchoCanceller;
 use crate::preprocess::resample::{ResampleError, StreamResampler};
 
 /// Samples per emitted mixed frame. ~10 ms at 16 kHz mono.
@@ -43,6 +51,14 @@ const MAX_DRIFT_SAMPLES: usize = MIX_THRESHOLD * 32;
 /// frame cover the same time span; above it a dead source would
 /// otherwise stall the mix for good.
 const STALL_SKEW_SAMPLES: usize = MIX_THRESHOLD * 20;
+
+/// Starting guess for how far the microphone's echo trails the system
+/// audio in the mixer's buffers. Measured 95–121 ms on macOS with built-in
+/// speakers and microphone; AEC3 refines it with its own estimator.
+const AEC_DELAY_HINT_MS: i32 = 100;
+
+/// Emitted frames between echo-canceller status logs (~10 s).
+const AEC_LOG_EVERY: u64 = 1_000;
 
 /// Channel depth in mixed frames. ~5 s of headroom at 10 ms/frame.
 const CHANNEL_CAPACITY: usize = 512;
@@ -235,6 +251,15 @@ async fn run_mixer(
     let mut sys_buf: Vec<Sample> = Vec::with_capacity(MIX_THRESHOLD * 4);
     let mut elapsed_ns: u64 = 0;
 
+    // AEC3 works on 10 ms frames; the mixer emits exactly that at 16 kHz.
+    let mut aec = (target_format.sample_rate_hz == EchoCanceller::RATE_HZ
+        && MIX_THRESHOLD == EchoCanceller::FRAME)
+        .then(|| EchoCanceller::new(AEC_DELAY_HINT_MS));
+    if aec.is_none() {
+        debug!(target = ?target_format, "mixed-stream: echo cancellation needs 16 kHz output; off");
+    }
+    let mut emitted: u64 = 0;
+
     // Nanoseconds per (mono) sample at the declared target rate.
     let ns_per_sample = if target_format.sample_rate_hz > 0 {
         1_000_000_000u64 / u64::from(target_format.sample_rate_hz)
@@ -258,13 +283,34 @@ async fn run_mixer(
             let use_mic = mic_active.load(Ordering::Relaxed);
             let use_sys = sys_active.load(Ordering::Relaxed);
 
+            // A stalled source counts as silence.
+            let mut mic_chunk = [0.0_f32; MIX_THRESHOLD];
+            let mut sys_chunk = [0.0_f32; MIX_THRESHOLD];
+            if take_mic {
+                mic_chunk.copy_from_slice(&mic_buf[..n]);
+            }
+            if take_sys {
+                sys_chunk.copy_from_slice(&sys_buf[..n]);
+            }
+            if let Some(aec) = aec.as_mut() {
+                aec.process(&sys_chunk, &mut mic_chunk);
+                emitted += 1;
+                if emitted.is_multiple_of(AEC_LOG_EVERY) {
+                    debug!(
+                        erle_db = ?aec.erle_db(),
+                        delay_ms = ?aec.delay_ms(),
+                        "mixed-stream: echo canceller status"
+                    );
+                }
+            }
+
             // Gain follows the controls, not availability: a stalled source
             // counts as silence at the same mix gain, so the level never
             // jumps while both sources are enabled.
             let mut mixed = Vec::with_capacity(n);
             for i in 0..n {
-                let mic_s = if take_mic { mic_buf[i] } else { 0.0 };
-                let sys_s = if take_sys { sys_buf[i] } else { 0.0 };
+                let mic_s = mic_chunk[i];
+                let sys_s = sys_chunk[i];
                 let sample = match (use_mic, use_sys) {
                     (true, true) => (mic_s + sys_s) * 0.5,
                     (true, false) => mic_s,
@@ -568,6 +614,89 @@ mod tests {
             frames.push(f);
         }
         frames
+    }
+
+    /// Yields one frame per millisecond tick, then blocks like a live
+    /// stream.
+    struct PacedStream {
+        format: AudioFormat,
+        frames: std::collections::VecDeque<AudioFrame>,
+        tick: tokio::time::Interval,
+    }
+
+    impl PacedStream {
+        fn boxed(format: AudioFormat, frames: Vec<AudioFrame>) -> Box<dyn AudioStream> {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            Box::new(Self {
+                format,
+                frames: frames.into(),
+                tick,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AudioStream for PacedStream {
+        fn format(&self) -> AudioFormat {
+            self.format
+        }
+        async fn next_frame(&mut self) -> Option<AudioFrame> {
+            self.tick.tick().await;
+            match self.frames.pop_front() {
+                Some(f) => Some(f),
+                None => std::future::pending().await,
+            }
+        }
+        async fn stop(&mut self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    /// With speakers, the mic hears what the system plays about 100 ms
+    /// later. The mixer cancels that echo using the system stream as the
+    /// reference, even while system audio is muted in the mix.
+    #[tokio::test]
+    async fn the_speaker_echo_is_removed_from_the_microphone() {
+        let fmt = AudioFormat::WHISPER;
+        let rate = fmt.sample_rate_hz as usize;
+        let mut state = 7u32;
+        let far: Vec<f32> = (0..10 * rate)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.3
+            })
+            .collect();
+        let lag = rate / 10;
+        let echo: Vec<f32> = (0..far.len())
+            .map(|i| if i >= lag { far[i - lag] * 0.5 } else { 0.0 })
+            .collect();
+        let chunks = |x: &[f32]| -> Vec<AudioFrame> {
+            x.chunks(160)
+                .map(|c| AudioFrame {
+                    samples: c.to_vec(),
+                    format: fmt,
+                    captured_at_ns: 0,
+                })
+                .collect()
+        };
+        // Paced like real devices, so neither side outruns the other by
+        // the stall skew and gets padded.
+        let mic = PacedStream::boxed(fmt, chunks(&echo));
+        let sys = PacedStream::boxed(fmt, chunks(&far));
+        let (mut stream, ctrl) = MixedStream::new(mic, sys, fmt).expect("build mixed stream");
+        ctrl.sys_active.store(false, Ordering::Relaxed);
+
+        let out: Vec<f32> = drain(&mut stream, Duration::from_millis(200))
+            .await
+            .into_iter()
+            .flat_map(|f| f.samples)
+            .collect();
+        assert_eq!(out.len(), echo.len());
+        let tail = 3 * rate;
+        let db = |x: &[f32]| 20.0 * rms(&x[x.len() - tail..]).max(1e-9).log10();
+        let reduction = db(&echo) - db(&out);
+        assert!(reduction >= 20.0, "echo reduced by {reduction:.1} dB");
     }
 
     /// Mic and system audio that arrive interleaved in time must be
