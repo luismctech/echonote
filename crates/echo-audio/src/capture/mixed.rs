@@ -705,8 +705,11 @@ mod tests {
     async fn both_sources_are_mixed_into_the_same_frames() {
         let fmt = AudioFormat::WHISPER;
         let total = 3_200;
-        let mic = ScriptedStream::boxed(fmt, frames_of(total, 800, 440.0, fmt));
-        let sys = ScriptedStream::boxed(fmt, frames_of(total, 800, 1_000.0, fmt));
+        // 10 ms frames: the mic would have to win 20 reads in a row to
+        // lead by the stall skew (3 200 samples, the whole input) and get
+        // the system side padded with silence.
+        let mic = ScriptedStream::boxed(fmt, frames_of(total, 160, 440.0, fmt));
+        let sys = ScriptedStream::boxed(fmt, frames_of(total, 160, 1_000.0, fmt));
         let (mut stream, _ctrl) = MixedStream::new(mic, sys, fmt).expect("build mixed stream");
 
         let frames = drain(&mut stream, Duration::from_millis(200)).await;
@@ -721,6 +724,29 @@ mod tests {
                 "frame {i} must carry both tones: 440 Hz {p440}, 1 kHz {p1000}, floor {silence}"
             );
         }
+    }
+
+    /// Echo cancellation needs 16 kHz; any other target mixes as before.
+    #[tokio::test]
+    async fn a_non_16k_target_mixes_without_echo_cancellation() {
+        let fmt = AudioFormat {
+            sample_rate_hz: 48_000,
+            channels: 1,
+        };
+        let total = 4_800;
+        let mic = ScriptedStream::boxed(fmt, frames_of(total, 160, 440.0, fmt));
+        let sys = ScriptedStream::boxed(fmt, frames_of(total, 160, 1_000.0, fmt));
+        let (mut stream, _ctrl) = MixedStream::new(mic, sys, fmt).expect("build mixed stream");
+
+        let out: Vec<f32> = drain(&mut stream, Duration::from_millis(200))
+            .await
+            .into_iter()
+            .flat_map(|f| f.samples)
+            .collect();
+        assert_eq!(out.len(), total);
+        let floor = tone_power(&out, 2_500.0, fmt.sample_rate_hz);
+        assert!(tone_power(&out, 440.0, fmt.sample_rate_hz) > 10.0 * floor);
+        assert!(tone_power(&out, 1_000.0, fmt.sample_rate_hz) > 10.0 * floor);
     }
 
     /// A mic that reconnects with another configuration tags its frames
