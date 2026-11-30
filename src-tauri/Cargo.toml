@@ -59,7 +59,7 @@ dirs = "6"
 keepawake = "0.6"
 sha2 = "0.11"
 scopeguard = "1"
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tauri-plugin-dialog = "2.8.2"
 tauri-plugin-global-shortcut = "2.4.1"
 specta.workspace = true
