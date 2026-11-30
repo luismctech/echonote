@@ -24,4 +24,4 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-dirs = "6"
+dirs = "7"

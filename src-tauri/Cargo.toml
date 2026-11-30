@@ -55,7 +55,7 @@ thiserror = { workspace = true }
 # remains the runtime.
 futures = { workspace = true }
 reqwest = { workspace = true }
-dirs = "6"
+dirs = "7"
 keepawake = "0.6"
 sha2 = "0.11"
 scopeguard = "1"
